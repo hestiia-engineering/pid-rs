@@ -102,7 +102,7 @@ impl<T: PartialOrd + num_traits::Signed + Copy> Number for T {}
 /// # Type Warning
 ///
 /// [Number] is abstract and can be used with anything from a [i32] to an [i128] (as well as user-defined types). Because of this, very small types might overflow during calculation in [`next_control_output`](Self::next_control_output). You probably don't want to use [i8] or user-defined types around that size so keep that in mind when designing your controller.
-#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 pub struct Pid<T: Number> {
     /// Ideal setpoint to strive for.
@@ -125,6 +125,8 @@ pub struct Pid<T: Number> {
     integral_term: T,
     /// Previously found measurement whilst using the [Pid::next_control_output] method.
     prev_measurement: Option<T>,
+    /// Optional integral windup protection strategy.
+    pub integral_windup_protection: Option<IntegralWindupProtection>,
 }
 
 /// Output of [controller iterations](Pid::next_control_output) with weights
@@ -158,6 +160,18 @@ pub struct ControlOutput<T: Number> {
     pub output: T,
 }
 
+/// Advanced integral windup protection strategies for the PID controller.
+/// This is used to prevent the integral term from accumulating excessively when the output is saturated or when the error is large for extended periods of time.
+/// This can help to prevent overshoot and oscillations in the control output.
+/// Note that the integral term limit is still applied in all cases, so the integral term will not exceed the defined limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IntegralWindupProtection {
+    /// Conditional Integration, or clamping, is a strategy that only integrates the error when the output is within the output limit.
+    /// If the output is saturated, i.e. beyond the output limit, the integral term will not be updated.
+    /// This helps to prevent integral windup in cases where the output is saturated for extended periods of time.
+    ConditionalIntegration,
+}
+
 impl<T> Pid<T>
 where
     T: Number,
@@ -180,6 +194,7 @@ where
             d_limit: T::zero(),
             integral_term: T::zero(),
             prev_measurement: None,
+            integral_windup_protection: None,
         }
     }
 
@@ -210,6 +225,15 @@ where
         self
     }
 
+    /// Sets the integral windup protection strategy for this controller.
+    pub fn windup_protection(
+        &mut self,
+        strategy: IntegralWindupProtection,
+    ) -> &mut Self {
+        self.integral_windup_protection = Some(strategy);
+        self
+    }
+
     /// Given a new measurement, calculates the next [control output](ControlOutput).
     ///
     /// # Panics
@@ -224,17 +248,6 @@ where
         let p_unbounded = error * self.kp;
         let p = apply_limit(self.p_limit, p_unbounded);
 
-        // Mitigate output jumps when ki(t) != ki(t-1).
-        // While it's standard to use an error_integral that's a running sum of
-        // just the error (no ki), because we support ki changing dynamically,
-        // we store the entire term so that we don't need to remember previous
-        // ki values.
-        self.integral_term = self.integral_term + error * self.ki;
-
-        // Mitigate integral windup: Don't want to keep building up error
-        // beyond what i_limit will allow.
-        self.integral_term = apply_limit(self.i_limit, self.integral_term);
-
         // Mitigate derivative kick: Use the derivative of the measurement
         // rather than the derivative of the error.
         let d_unbounded = -match self.prev_measurement.as_ref() {
@@ -243,6 +256,43 @@ where
         } * self.kd;
         self.prev_measurement = Some(measurement);
         let d = apply_limit(self.d_limit, d_unbounded);
+
+        // Update the integral term based on the windup protection strategy.
+        // If no windup protection is set, we simply integrate the error.
+        match self.integral_windup_protection {
+            None => {
+                // Mitigate output jumps when ki(t) != ki(t-1).
+                // While it's standard to use an error_integral that's a running sum of
+                // just the error (no ki), because we support ki changing dynamically,
+                // we store the entire term so that we don't need to remember previous
+                // ki values.
+                self.integral_term = self.integral_term + error * self.ki;
+                // Limit the integral term to the defined limit
+                self.integral_term = apply_limit(self.i_limit, self.integral_term);
+            }
+            Some(IntegralWindupProtection::ConditionalIntegration) => {
+                // We need to check if the output is saturated before updating the integral term.
+                let provisional_output = p + self.integral_term + d;
+                let integral_increment = error * self.ki;
+                let should_update_integral = if provisional_output >= self.output_limit.abs() {
+                    // The output is saturated high, so we freeze the integral term to prevent windup.
+                    // Updates are only allowed if they decrease the integral term.
+                    integral_increment.is_negative()
+                } else if provisional_output <= -self.output_limit.abs() {
+                    // The output is saturated low, so we freeze the integral term to prevent windup.
+                    // Updates are only allowed if they increase the integral term.
+                    integral_increment.is_positive()
+                } else {
+                    // The output is not saturated, we can safely update the integral term.
+                    true
+                };
+                
+                if should_update_integral {
+                    self.integral_term = self.integral_term + integral_increment;
+                    self.integral_term = apply_limit(self.i_limit, self.integral_term);
+                }
+            }
+        }
 
         // Calculate the final output by adding together the PID terms, then
         // apply the final defined output limit
