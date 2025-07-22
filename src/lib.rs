@@ -337,6 +337,7 @@ fn apply_limit<T: Number>(limit: T, value: T) -> T {
 mod tests {
     use super::Pid;
     use crate::ControlOutput;
+    use crate::IntegralWindupProtection;
 
     /// Proportional-only controller operation and limits
     #[test]
@@ -558,4 +559,76 @@ mod tests {
         assert_eq!(out.d, 0.0);
         assert_eq!(out.output, 10.0);
     }
+
+    /// Test that integral windup protection prevents accumulation when saturated
+    #[test]
+    fn test_conditional_integration_prevents_windup() {
+        let mut pid = Pid::new(10.0, 20.0); // setpoint=100, output_limit=10
+        pid.p(1.2, 20.0)
+           .i(0.5, 20.0)
+           .d(0.0, 20.0)
+           .windup_protection(IntegralWindupProtection::ConditionalIntegration);
+
+        // First iteration: large error should saturate output
+        let out1 = pid.next_control_output(0.0); // error = 100
+        assert_eq!(out1.p, 12.0); 
+        assert_eq!(out1.i, 5.0); 
+        assert_eq!(out1.output, 17.0); // not saturated yet
+
+        // Second iteration: integral can increase again
+        let out2 = pid.next_control_output(0.0);
+        assert_eq!(out2.i, 10.0);
+        assert_eq!(out2.output, 20.0); // now saturated
+
+        // Third iteration: integral should not increase further
+        let out3 = pid.next_control_output(0.0);
+        assert_eq!(out3.i, 10.0); // no increase
+
+        // Fourth iteration: integral should not increase further
+        let out4 = pid.next_control_output(0.0);
+        assert_eq!(out4.i, 10.0); // still no increase
+    }
+
+    /// Test that integral can decrease when error reverses
+    #[test]
+    fn test_conditional_integration_allows_recovery() {
+        let mut pid = Pid::new(10.0, 20.0);
+        pid.p(1.0, 20.0)
+           .i(0.5, 20.0)
+           .d(0.0, 20.0)
+           .windup_protection(IntegralWindupProtection::ConditionalIntegration);
+
+        // Build up integral term
+        pid.next_control_output(0.0); // error = 10, integral = 5
+        let out1 = pid.next_control_output(0.0); // error = 10, integral += 5
+        assert_eq!(out1.i, 10.0);
+        assert_eq!(out1.output, 20.0); // saturated
+
+        // Now overshoot the setpoint - integral should decrease
+        let out2 = pid.next_control_output(20.0); // error = -10, integral -= 5
+        assert!(out2.i < 10.0); // Should decrease
+        assert_eq!(out2.i, 5.0); // 50 + (-10 * 0.5)
+
+        // Decrease to saturated low
+        let out3 = pid.next_control_output(20.0); // error = -10, integral -= 5
+        assert_eq!(out3.i , 0.0);
+        let out4 = pid.next_control_output(20.0); // error = -10, integral -= 5
+        assert_eq!(out4.i , -5.0);
+        assert_eq!(out4.output, -15.0);
+        let out5 = pid.next_control_output(20.0); // error = -10, integral -= 5
+        assert_eq!(out5.i , -10.0);
+        assert_eq!(out5.output, -20.0); // saturated low
+
+        // Now the integral term should not decrease
+        let out6 = pid.next_control_output(30.0); // error = -20, integral -= 10
+        assert_eq!(out6.i, -10.0); // stays at -10.
+        assert_eq!(out6.output, -20.0); // still saturated low
+
+        // Now reverse the error again
+        let out7 = pid.next_control_output(0.0); // error = 10, integral += 5
+        assert_eq!(out7.i, -5.0); // should increase again
+        assert_eq!(out7.output, 5.0); // not saturated
+
+    }
+
 }
