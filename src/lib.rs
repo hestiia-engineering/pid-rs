@@ -44,26 +44,15 @@
 //! ```
 #![no_std]
 
+mod limit;
+mod number;
+
+pub use limit::Limit;
+pub use number::Number;
+
+
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-
-/// A trait for any numeric type usable in the PID controller
-///
-/// This trait is automatically implemented for all types that satisfy `PartialOrd + num_traits::Signed + Copy`. This includes all of the signed float types and builtin integer except for [isize]:
-/// - [i8]
-/// - [i16]
-/// - [i32]
-/// - [i64]
-/// - [i128]
-/// - [f32]
-/// - [f64]
-///
-/// As well as any user type that matches the requirements
-pub trait Number: PartialOrd + num_traits::Signed + Copy {}
-
-// Implement `Number` for all types that
-// satisfy `PartialOrd + num_traits::Signed + Copy`.
-impl<T: PartialOrd + num_traits::Signed + Copy> Number for T {}
 
 /// Adjustable proportional-integral-derivative (PID) controller.
 ///
@@ -108,19 +97,19 @@ pub struct Pid<T: Number> {
     /// Ideal setpoint to strive for.
     pub setpoint: T,
     /// Defines the overall output filter limit.
-    pub output_limit: T,
+    pub output_limit: Limit<T>,
     /// Proportional gain.
     pub kp: T,
     /// Integral gain.
     pub ki: T,
     /// Derivative gain.
     pub kd: T,
-    /// Limiter for the proportional term: `-p_limit <= P <= p_limit`.
-    pub p_limit: T,
-    /// Limiter for the integral term: `-i_limit <= I <= i_limit`.
-    pub i_limit: T,
-    /// Limiter for the derivative term: `-d_limit <= D <= d_limit`.
-    pub d_limit: T,
+    /// Limiter for the proportional term: `p_limit.min <= P <= p_limit.max`.
+    pub p_limit: Limit<T>,
+    /// Limiter for the integral term: `i_limit.min <= I <= i_limit.max`.
+    pub i_limit: Limit<T>,
+    /// Limiter for the derivative term: `d_limit.min <= D <= d_limit.max`.
+    pub d_limit: Limit<T>,
     /// Last calculated integral value if [Pid::ki] is used.
     integral_term: T,
     /// Previously found measurement whilst using the [Pid::next_control_output] method.
@@ -182,16 +171,16 @@ where
     /// - [Self::p()]: Proportional term setting
     /// - [Self::i()]: Integral term setting
     /// - [Self::d()]: Derivative term setting
-    pub fn new(setpoint: impl Into<T>, output_limit: impl Into<T>) -> Self {
+    pub fn new(setpoint: impl Into<T>, output_limit: impl Into<Limit<T>>) -> Self {
         Self {
             setpoint: setpoint.into(),
             output_limit: output_limit.into(),
             kp: T::zero(),
             ki: T::zero(),
             kd: T::zero(),
-            p_limit: T::zero(),
-            i_limit: T::zero(),
-            d_limit: T::zero(),
+            p_limit: Limit::<T>::zero(),
+            i_limit: Limit::<T>::zero(),
+            d_limit: Limit::<T>::zero(),
             integral_term: T::zero(),
             prev_measurement: None,
             integral_windup_protection: None,
@@ -199,22 +188,25 @@ where
     }
 
     /// Sets the [Self::p] term for this controller.
-    pub fn p(&mut self, gain: impl Into<T>, limit: impl Into<T>) -> &mut Self {
+    pub fn p(&mut self, gain: impl Into<T>, limit: impl Into<Limit<T>>) -> &mut Self {
         self.kp = gain.into();
+        // Note that if limit is a number, it will be converted to a symmetric limit.
         self.p_limit = limit.into();
         self
     }
 
     /// Sets the [Self::i] term for this controller.
-    pub fn i(&mut self, gain: impl Into<T>, limit: impl Into<T>) -> &mut Self {
+    pub fn i(&mut self, gain: impl Into<T>, limit: impl Into<Limit<T>>) -> &mut Self {
         self.ki = gain.into();
+        // Note that if limit is a number, it will be converted to a symmetric limit.
         self.i_limit = limit.into();
         self
     }
 
     /// Sets the [Self::d] term for this controller.
-    pub fn d(&mut self, gain: impl Into<T>, limit: impl Into<T>) -> &mut Self {
+    pub fn d(&mut self, gain: impl Into<T>, limit: impl Into<Limit<T>>) -> &mut Self {
         self.kd = gain.into();
+        // Note that if limit is a number, it will be converted to a symmetric limit.
         self.d_limit = limit.into();
         self
     }
@@ -246,7 +238,7 @@ where
 
         // Calculate the proportional term and limit to it's individual limit
         let p_unbounded = error * self.kp;
-        let p = apply_limit(self.p_limit, p_unbounded);
+        let p = self.p_limit.apply(p_unbounded);
 
         // Mitigate derivative kick: Use the derivative of the measurement
         // rather than the derivative of the error.
@@ -255,7 +247,7 @@ where
             None => T::zero(),
         } * self.kd;
         self.prev_measurement = Some(measurement);
-        let d = apply_limit(self.d_limit, d_unbounded);
+        let d = self.d_limit.apply(d_unbounded);
 
         // Update the integral term based on the windup protection strategy.
         // If no windup protection is set, we simply integrate the error.
@@ -268,17 +260,17 @@ where
                 // ki values.
                 self.integral_term = self.integral_term + error * self.ki;
                 // Limit the integral term to the defined limit
-                self.integral_term = apply_limit(self.i_limit, self.integral_term);
+                self.integral_term = self.i_limit.apply(self.integral_term);
             }
             Some(IntegralWindupProtection::ConditionalIntegration) => {
                 // We need to check if the output is saturated before updating the integral term.
                 let provisional_output = p + self.integral_term + d;
                 let integral_increment = error * self.ki;
-                let should_update_integral = if provisional_output >= self.output_limit.abs() {
+                let should_update_integral = if provisional_output >= self.output_limit.max {
                     // The output is saturated high, so we freeze the integral term to prevent windup.
                     // Updates are only allowed if they decrease the integral term.
                     integral_increment.is_negative()
-                } else if provisional_output <= -self.output_limit.abs() {
+                } else if provisional_output <= self.output_limit.min {
                     // The output is saturated low, so we freeze the integral term to prevent windup.
                     // Updates are only allowed if they increase the integral term.
                     integral_increment.is_positive()
@@ -289,7 +281,7 @@ where
                 
                 if should_update_integral {
                     self.integral_term = self.integral_term + integral_increment;
-                    self.integral_term = apply_limit(self.i_limit, self.integral_term);
+                    self.integral_term = self.i_limit.apply(self.integral_term);
                 }
             }
         }
@@ -297,7 +289,7 @@ where
         // Calculate the final output by adding together the PID terms, then
         // apply the final defined output limit
         let output = p + self.integral_term + d;
-        let output = apply_limit(self.output_limit, output);
+        let output = self.output_limit.apply(output);
 
         // Return the individual term's contributions and the final output
         ControlOutput {
@@ -328,15 +320,11 @@ where
     }
 }
 
-/// Saturating the input `value` according the absolute `limit` (`-abs(limit) <= output <= abs(limit)`).
-fn apply_limit<T: Number>(limit: T, value: T) -> T {
-    num_traits::clamp(value, -limit.abs(), limit.abs())
-}
 
 #[cfg(test)]
 mod tests {
     use super::Pid;
-    use crate::ControlOutput;
+    use crate::{ControlOutput, Limit};
     use crate::IntegralWindupProtection;
 
     /// Proportional-only controller operation and limits
@@ -350,7 +338,7 @@ mod tests {
         assert_eq!(pid.next_control_output(0.0).output, 20.0);
 
         // Test proportional limit
-        pid.p_limit = 10.0;
+        pid.p_limit = 10.0.into();
         assert_eq!(pid.next_control_output(0.0).output, 10.0);
     }
 
@@ -367,7 +355,7 @@ mod tests {
         assert_eq!(pid.next_control_output(5.0).output, -10.0);
 
         // Test derivative limit
-        pid.d_limit = 5.0;
+        pid.d_limit = 5.0.into();
         assert_eq!(pid.next_control_output(10.0).output, -5.0);
     }
 
@@ -383,7 +371,7 @@ mod tests {
         assert_eq!(pid.next_control_output(5.0).output, 50.0);
 
         // Test limit
-        pid.i_limit = 50.0;
+        pid.i_limit = 50.0.into();
         assert_eq!(pid.next_control_output(5.0).output, 50.0);
         // Test that limit doesn't impede reversal of error integral
         assert_eq!(pid.next_control_output(15.0).output, 40.0);
@@ -394,13 +382,13 @@ mod tests {
         assert_eq!(pid2.next_control_output(0.0).output, -20.0);
         assert_eq!(pid2.next_control_output(0.0).output, -40.0);
 
-        pid2.i_limit = 50.0;
+        pid2.i_limit = 50.0.into();
         assert_eq!(pid2.next_control_output(-5.0).output, -50.0);
         // Test that limit doesn't impede reversal of error integral
         assert_eq!(pid2.next_control_output(-15.0).output, -40.0);
     }
 
-    /// Checks that a full PID controller's limits work properly through multiple output iterations
+    /// Checks that a full PID controller's symmetrical limits work properly through multiple output iterations
     #[test]
     fn output_limit() {
         let mut pid = Pid::new(10.0, 1.0);
@@ -413,6 +401,29 @@ mod tests {
         let out = pid.next_control_output(20.0);
         assert_eq!(out.p, -10.0); // 1.0 * (10.0 - 20.0)
         assert_eq!(out.output, -1.0);
+    }
+
+    /// Checks that a full PID controller's asymmetrical limits work properly through multiple output iterations
+    #[test]
+    fn output_limit_asymmetrical() {
+        let mut pid = Pid::new(10.0, Limit::from_zero(1.0));
+        pid.p(1.0, 100.0)
+           .i(0.0, 100.0)
+           .d(0.0, 100.0);
+
+        let out = pid.next_control_output(0.0);
+        assert_eq!(out.p, 10.0); // 1.0 * 10.0
+        assert_eq!(out.output, 1.0);
+
+        let out = pid.next_control_output(20.0);
+        assert_eq!(out.p, -10.0); // 1.0 * (10.0 - 20.0)
+        assert_eq!(out.output, 0.0);
+
+        // Modify PID to clamp P as well
+        pid.p_limit = Limit::from_zero(100.0);
+        let out = pid.next_control_output(20.0);
+        assert_eq!(out.p, 0.0); // clamped
+        assert_eq!(out.output, 0.0);
     }
 
     /// Combined PID operation
