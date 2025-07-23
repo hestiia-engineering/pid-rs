@@ -56,7 +56,11 @@ impl<T: Number> Limit<T> {
             max: T::zero(),
         }
     }
-    
+
+    /// Saturates the input `value` according to the `limit` (`limit.min <= output <= limit.max`).
+    pub fn apply(&self, value: T) -> T {
+        num_traits::clamp(value, self.min, self.max)
+    }
 }
 
 // Implement Into<Limit> for all types that satisy Into<T> where T: Number.

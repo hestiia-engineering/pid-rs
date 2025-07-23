@@ -214,7 +214,7 @@ where
 
         // Calculate the proportional term and limit to it's individual limit
         let p_unbounded = error * self.kp;
-        let p = apply_limit(self.p_limit, p_unbounded);
+        let p = self.p_limit.apply(p_unbounded);
 
         // Mitigate output jumps when ki(t) != ki(t-1).
         // While it's standard to use an error_integral that's a running sum of
@@ -225,7 +225,7 @@ where
 
         // Mitigate integral windup: Don't want to keep building up error
         // beyond what i_limit will allow.
-        self.integral_term = apply_limit(self.i_limit, self.integral_term);
+        self.integral_term = self.i_limit.apply(self.integral_term);
 
         // Mitigate derivative kick: Use the derivative of the measurement
         // rather than the derivative of the error.
@@ -234,12 +234,12 @@ where
             None => T::zero(),
         } * self.kd;
         self.prev_measurement = Some(measurement);
-        let d = apply_limit(self.d_limit, d_unbounded);
+        let d = self.d_limit.apply(d_unbounded);
 
         // Calculate the final output by adding together the PID terms, then
         // apply the final defined output limit
         let output = p + self.integral_term + d;
-        let output = apply_limit(self.output_limit, output);
+        let output = self.output_limit.apply(output);
 
         // Return the individual term's contributions and the final output
         ControlOutput {
@@ -270,10 +270,6 @@ where
     }
 }
 
-/// Saturating the input `value` according the `limit` (`limit.min <= output <= limit.max`).
-fn apply_limit<T: Number>(limit: Limit<T>, value: T) -> T {
-    num_traits::clamp(value, limit.min, limit.max)
-}
 
 #[cfg(test)]
 mod tests {
