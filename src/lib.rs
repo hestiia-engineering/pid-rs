@@ -44,26 +44,15 @@
 //! ```
 #![no_std]
 
+mod limit;
+mod number;
+
+pub use limit::Limit;
+pub use number::Number;
+
+
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-
-/// A trait for any numeric type usable in the PID controller
-///
-/// This trait is automatically implemented for all types that satisfy `PartialOrd + num_traits::Signed + Copy`. This includes all of the signed float types and builtin integer except for [isize]:
-/// - [i8]
-/// - [i16]
-/// - [i32]
-/// - [i64]
-/// - [i128]
-/// - [f32]
-/// - [f64]
-///
-/// As well as any user type that matches the requirements
-pub trait Number: PartialOrd + num_traits::Signed + Copy {}
-
-// Implement `Number` for all types that
-// satisfy `PartialOrd + num_traits::Signed + Copy`.
-impl<T: PartialOrd + num_traits::Signed + Copy> Number for T {}
 
 /// Adjustable proportional-integral-derivative (PID) controller.
 ///
@@ -102,25 +91,25 @@ impl<T: PartialOrd + num_traits::Signed + Copy> Number for T {}
 /// # Type Warning
 ///
 /// [Number] is abstract and can be used with anything from a [i32] to an [i128] (as well as user-defined types). Because of this, very small types might overflow during calculation in [`next_control_output`](Self::next_control_output). You probably don't want to use [i8] or user-defined types around that size so keep that in mind when designing your controller.
-#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 pub struct Pid<T: Number> {
     /// Ideal setpoint to strive for.
     pub setpoint: T,
     /// Defines the overall output filter limit.
-    pub output_limit: T,
+    pub output_limit: Limit<T>,
     /// Proportional gain.
     pub kp: T,
     /// Integral gain.
     pub ki: T,
     /// Derivative gain.
     pub kd: T,
-    /// Limiter for the proportional term: `-p_limit <= P <= p_limit`.
-    pub p_limit: T,
-    /// Limiter for the integral term: `-i_limit <= I <= i_limit`.
-    pub i_limit: T,
-    /// Limiter for the derivative term: `-d_limit <= D <= d_limit`.
-    pub d_limit: T,
+    /// Limiter for the proportional term: `p_limit.min <= P <= p_limit.max`.
+    pub p_limit: Limit<T>,
+    /// Limiter for the integral term: `i_limit.min <= I <= i_limit.max`.
+    pub i_limit: Limit<T>,
+    /// Limiter for the derivative term: `d_limit.min <= D <= d_limit.max`.
+    pub d_limit: Limit<T>,
     /// Last calculated integral value if [Pid::ki] is used.
     integral_term: T,
     /// Previously found measurement whilst using the [Pid::next_control_output] method.
@@ -168,38 +157,41 @@ where
     /// - [Self::p()]: Proportional term setting
     /// - [Self::i()]: Integral term setting
     /// - [Self::d()]: Derivative term setting
-    pub fn new(setpoint: impl Into<T>, output_limit: impl Into<T>) -> Self {
+    pub fn new(setpoint: impl Into<T>, output_limit: impl Into<Limit<T>>) -> Self {
         Self {
             setpoint: setpoint.into(),
             output_limit: output_limit.into(),
             kp: T::zero(),
             ki: T::zero(),
             kd: T::zero(),
-            p_limit: T::zero(),
-            i_limit: T::zero(),
-            d_limit: T::zero(),
+            p_limit: Limit::<T>::zero(),
+            i_limit: Limit::<T>::zero(),
+            d_limit: Limit::<T>::zero(),
             integral_term: T::zero(),
             prev_measurement: None,
         }
     }
 
     /// Sets the [Self::p] term for this controller.
-    pub fn p(&mut self, gain: impl Into<T>, limit: impl Into<T>) -> &mut Self {
+    pub fn p(&mut self, gain: impl Into<T>, limit: impl Into<Limit<T>>) -> &mut Self {
         self.kp = gain.into();
+        // Note that if limit is a number, it will be converted to a symmetric limit.
         self.p_limit = limit.into();
         self
     }
 
     /// Sets the [Self::i] term for this controller.
-    pub fn i(&mut self, gain: impl Into<T>, limit: impl Into<T>) -> &mut Self {
+    pub fn i(&mut self, gain: impl Into<T>, limit: impl Into<Limit<T>>) -> &mut Self {
         self.ki = gain.into();
+        // Note that if limit is a number, it will be converted to a symmetric limit.
         self.i_limit = limit.into();
         self
     }
 
     /// Sets the [Self::d] term for this controller.
-    pub fn d(&mut self, gain: impl Into<T>, limit: impl Into<T>) -> &mut Self {
+    pub fn d(&mut self, gain: impl Into<T>, limit: impl Into<Limit<T>>) -> &mut Self {
         self.kd = gain.into();
+        // Note that if limit is a number, it will be converted to a symmetric limit.
         self.d_limit = limit.into();
         self
     }
@@ -278,9 +270,9 @@ where
     }
 }
 
-/// Saturating the input `value` according the absolute `limit` (`-abs(limit) <= output <= abs(limit)`).
-fn apply_limit<T: Number>(limit: T, value: T) -> T {
-    num_traits::clamp(value, -limit.abs(), limit.abs())
+/// Saturating the input `value` according the `limit` (`limit.min <= output <= limit.max`).
+fn apply_limit<T: Number>(limit: Limit<T>, value: T) -> T {
+    num_traits::clamp(value, limit.min, limit.max)
 }
 
 #[cfg(test)]
@@ -299,7 +291,7 @@ mod tests {
         assert_eq!(pid.next_control_output(0.0).output, 20.0);
 
         // Test proportional limit
-        pid.p_limit = 10.0;
+        pid.p_limit = 10.0.into();
         assert_eq!(pid.next_control_output(0.0).output, 10.0);
     }
 
@@ -316,7 +308,7 @@ mod tests {
         assert_eq!(pid.next_control_output(5.0).output, -10.0);
 
         // Test derivative limit
-        pid.d_limit = 5.0;
+        pid.d_limit = 5.0.into();
         assert_eq!(pid.next_control_output(10.0).output, -5.0);
     }
 
@@ -332,7 +324,7 @@ mod tests {
         assert_eq!(pid.next_control_output(5.0).output, 50.0);
 
         // Test limit
-        pid.i_limit = 50.0;
+        pid.i_limit = 50.0.into();
         assert_eq!(pid.next_control_output(5.0).output, 50.0);
         // Test that limit doesn't impede reversal of error integral
         assert_eq!(pid.next_control_output(15.0).output, 40.0);
@@ -343,7 +335,7 @@ mod tests {
         assert_eq!(pid2.next_control_output(0.0).output, -20.0);
         assert_eq!(pid2.next_control_output(0.0).output, -40.0);
 
-        pid2.i_limit = 50.0;
+        pid2.i_limit = 50.0.into();
         assert_eq!(pid2.next_control_output(-5.0).output, -50.0);
         // Test that limit doesn't impede reversal of error integral
         assert_eq!(pid2.next_control_output(-15.0).output, -40.0);
