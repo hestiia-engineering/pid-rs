@@ -274,7 +274,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::Pid;
-    use crate::ControlOutput;
+    use crate::{ControlOutput, Limit};
 
     /// Proportional-only controller operation and limits
     #[test]
@@ -337,7 +337,7 @@ mod tests {
         assert_eq!(pid2.next_control_output(-15.0).output, -40.0);
     }
 
-    /// Checks that a full PID controller's limits work properly through multiple output iterations
+    /// Checks that a full PID controller's symmetrical limits work properly through multiple output iterations
     #[test]
     fn output_limit() {
         let mut pid = Pid::new(10.0, 1.0);
@@ -350,6 +350,29 @@ mod tests {
         let out = pid.next_control_output(20.0);
         assert_eq!(out.p, -10.0); // 1.0 * (10.0 - 20.0)
         assert_eq!(out.output, -1.0);
+    }
+
+    /// Checks that a full PID controller's asymmetrical limits work properly through multiple output iterations
+    #[test]
+    fn output_limit_asymmetrical() {
+        let mut pid = Pid::new(10.0, Limit::from_zero(1.0));
+        pid.p(1.0, 100.0)
+           .i(0.0, 100.0)
+           .d(0.0, 100.0);
+
+        let out = pid.next_control_output(0.0);
+        assert_eq!(out.p, 10.0); // 1.0 * 10.0
+        assert_eq!(out.output, 1.0);
+
+        let out = pid.next_control_output(20.0);
+        assert_eq!(out.p, -10.0); // 1.0 * (10.0 - 20.0)
+        assert_eq!(out.output, 0.0);
+
+        // Modify PID to clamp P as well
+        pid.p_limit = Limit::from_zero(100.0);
+        let out = pid.next_control_output(20.0);
+        assert_eq!(out.p, 0.0); // clamped
+        assert_eq!(out.output, 0.0);
     }
 
     /// Combined PID operation
@@ -496,4 +519,7 @@ mod tests {
         assert_eq!(out.d, 0.0);
         assert_eq!(out.output, 10.0);
     }
+
+
+
 }
