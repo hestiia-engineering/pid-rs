@@ -1,3 +1,5 @@
+> **Moved.** This repository now lives in the monorepo, at [`embedded/shared/pid-rs`](https://github.com/hestiia-engineering/embedded/tree/develop/shared/pid-rs). Work continues there; this repository is kept read-only for history.
+
 # PID Controller for Rust
 [![Latest Version]][crates.io] [![Documentation]][docs.rs] 
 
